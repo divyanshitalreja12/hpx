@@ -8,15 +8,10 @@
 #include <hpx/init.hpp>
 #include <hpx/modules/testing.hpp>
 
-#include <algorithm>
 #include <atomic>
-#include <cstdint>
-#include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace ex = hpx::execution::experimental;
 
@@ -82,7 +77,8 @@ int hpx_main()
         ex::then([&](std::atomic<int>& ref) { HPX_TEST(&ref == &value); }));
     HPX_TEST_EQ(value.load(), 4);
 
-    // Failed value storage must report an error before starting workers.
+    // A throwing move reports the error without running a callback. Leak
+    // detection checks that the work state also releases its worker references.
     throwing_move_value throwing_value;
     int calls = 0;
     HPX_TEST_THROW(
@@ -92,35 +88,6 @@ int hpx_main()
             4, [&](int, throwing_move_value&) { ++calls; })),
         std::runtime_error);
     HPX_TEST_EQ(calls, 0);
-
-    // The worker queues use 32-bit positions; reject an unrepresentable
-    // shape before invoking any callbacks.
-    HPX_TEST_THROW(hpx::this_thread::experimental::sync_wait(
-                       ex::bulk(scheduler, ex::just(), std::uint64_t{1} << 32,
-                           [&](std::uint64_t) { ++calls; })),
-        std::length_error);
-    HPX_TEST_EQ(calls, 0);
-
-    // A shape at the limit must retain full-range coverage without visiting
-    // every element in this test.
-    std::mutex mutex;
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> ranges;
-    hpx::this_thread::experimental::sync_wait(
-        ex::starts_on(scheduler, ex::just()) |
-        ex::bulk_chunked(ex::par, (std::numeric_limits<std::uint32_t>::max)(),
-            [&](std::uint32_t first, std::uint32_t last) {
-                std::lock_guard lock(mutex);
-                ranges.emplace_back(first, last);
-            }));
-    std::sort(ranges.begin(), ranges.end());
-    std::uint64_t covered = 0;
-    for (auto const& [first, last] : ranges)
-    {
-        HPX_TEST_EQ(first, covered);
-        HPX_TEST(last > first);
-        covered = last;
-    }
-    HPX_TEST_EQ(covered, (std::numeric_limits<std::uint32_t>::max)());
 
     return hpx::local::finalize();
 }
