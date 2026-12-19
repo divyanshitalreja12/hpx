@@ -108,6 +108,23 @@ void test_waiting_continuations(hpx::id_type const& target)
     }
 }
 
+// The failure observer may still be abandoning an older call when its peer
+// joins again. A call registered after the fence must keep its reply.
+void test_rejoined_peer_call(hpx::id_type const& target)
+{
+    hpx::future<int> old_call = hpx::async<wait_for_release_action>(target);
+    std::uint64_t const fence_epoch =
+        hpx::parcelset::detail::begin_outstanding_call_fence();
+    hpx::future<int> new_call = hpx::async<wait_for_release_action>(target);
+
+    hpx::parcelset::detail::abandon_outstanding_calls(
+        hpx::naming::get_locality_id_from_id(target), fence_epoch);
+
+    HPX_TEST_EQ(get_error_of(old_call), hpx::error::locality_was_disconnected);
+    hpx::async<release_action>(target).get();
+    HPX_TEST_EQ(new_call.get(), 42);
+}
+
 ///////////////////////////////////////////////////////////////////////////////
 // Sending a call fails, possibly after the call was completed.
 struct throws_on_copy
@@ -212,9 +229,9 @@ int hpx_main()
         test_destination(target);
         test_failing_post(target);
         test_waiting_continuations(target);
+        test_rejoined_peer_call(target);
 
         // the late results are dropped
-        hpx::async<release_action>(target).get();
         HPX_TEST_EQ(hpx::async<wait_for_release_action>(target).get(), 42);
     }
     return hpx::finalize();

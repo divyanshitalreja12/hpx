@@ -474,6 +474,10 @@ namespace {
     void fence_unresponsive_peer(
         hpx::id_type const& peer_locality, std::uint64_t const epoch)
     {
+#if defined(HPX_HAVE_FORCE_DISCONNECT) && defined(HPX_HAVE_NETWORKING)
+        std::uint64_t const call_fence_epoch =
+            hpx::parcelset::detail::begin_outstanding_call_fence();
+#endif
         hpx::error_code ec(hpx::throwmode::lightweight);
         [[maybe_unused]] auto const result = hpx::supervision::publish_event(
             peer_locality, hpx::supervision::event::failed, epoch, ec);
@@ -485,26 +489,12 @@ namespace {
             return;
         }
 
-        // publish_event() runs the observers of the fence before it returns,
-        // and these may take a while. Failure detection evicts the fenced
-        // peer meanwhile, and the peer may have been joined again since
-        // (registry::join() then starts a new epoch on its local state). The
-        // calls to the peer are tracked by locality only, so abandoning them
-        // now would fail the calls made to the peer that joined again as
-        // well. Abandon them only if the local state still holds this fence.
-        // This narrows the window, it doesn't close it: a join between this
-        // check and the abandon below still loses its calls.
-        hpx::error_code ec_recheck(hpx::throwmode::lightweight);
-        auto const state =
-            hpx::supervision::query_state(peer_locality, ec_recheck);
-        if (ec_recheck || state.epoch != epoch ||
-            state.last_event != hpx::supervision::event::failed)
-        {
-            return;
-        }
-
+        // Failure observers may evict the peer and let it join again before
+        // publish_event returns. The captured epoch selects only calls made
+        // before this fence; a call to the rejoined peer remains untouched.
         hpx::parcelset::detail::abandon_outstanding_calls(
-            hpx::naming::get_locality_id_from_id(peer_locality));
+            hpx::naming::get_locality_id_from_id(peer_locality),
+            call_fence_epoch);
 #endif
     }
 

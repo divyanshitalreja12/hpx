@@ -58,6 +58,8 @@ namespace hpx::parcelset::detail {
 
     private:
         friend HPX_EXPORT void abandon_outstanding_calls(std::uint32_t);
+        friend HPX_EXPORT void abandon_outstanding_calls(
+            std::uint32_t, std::uint64_t);
 
         virtual void add_call_reference() noexcept = 0;
         virtual void release_call_reference() noexcept = 0;
@@ -68,6 +70,7 @@ namespace hpx::parcelset::detail {
         outstanding_call* prev_ = nullptr;
         outstanding_call* next_ = nullptr;
         std::uint32_t locality_id_ = 0;
+        std::uint64_t fence_epoch_ = 0;
         bool tracked_ = false;
         bool linked_ = false;
         bool abandoned_ = false;
@@ -80,6 +83,15 @@ namespace hpx::parcelset::detail {
     // fails when its parcel is sent.
     HPX_CXX_EXPORT HPX_EXPORT void abandon_outstanding_calls(
         std::uint32_t locality_id);
+
+    // Advance the local fence epoch before publishing a failure. Calls
+    // registered after this point belong to a later epoch, even if the peer
+    // joins again while the failure observers are still running.
+    HPX_CXX_EXPORT HPX_EXPORT std::uint64_t begin_outstanding_call_fence();
+
+    // Abandon only calls registered at or before the captured fence epoch.
+    HPX_CXX_EXPORT HPX_EXPORT void abandon_outstanding_calls(
+        std::uint32_t locality_id, std::uint64_t fence_epoch);
 
     /// \endcond
 }    // namespace hpx::parcelset::detail

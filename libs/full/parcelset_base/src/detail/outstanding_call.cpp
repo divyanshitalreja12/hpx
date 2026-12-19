@@ -15,8 +15,10 @@
 
 #include <hpx/parcelset_base/detail/outstanding_call.hpp>
 
+#include <atomic>
 #include <cstdint>
 #include <exception>
+#include <limits>
 #include <mutex>
 
 namespace hpx::parcelset::detail {
@@ -28,6 +30,8 @@ namespace hpx::parcelset::detail {
         // list, the data of an entry is the first call of the list.
         using call_lists = hpx::spinlock_pool<outstanding_call,
             HPX_HAVE_SPINLOCK_POOL_NUM, outstanding_call*>;
+
+        std::atomic<std::uint64_t> current_fence_epoch{0};
     }    // namespace
 
     void outstanding_call::track(std::uint32_t const locality_id)
@@ -40,6 +44,7 @@ namespace hpx::parcelset::detail {
 
         auto& list = call_lists::entry_for(this);
         std::lock_guard<hpx::spinlock> l(list.mtx);
+        fence_epoch_ = current_fence_epoch.load(std::memory_order_relaxed);
         next_ = list.data;
         if (next_ != nullptr)
         {
@@ -92,7 +97,26 @@ namespace hpx::parcelset::detail {
         return true;
     }
 
+    std::uint64_t begin_outstanding_call_fence()
+    {
+        std::uint64_t const old_epoch =
+            current_fence_epoch.fetch_add(1, std::memory_order_relaxed);
+
+        // A track that read old_epoch already holds its list lock. Wait for
+        // those insertions before the fence publishes the failure.
+        call_lists::for_each_entry(
+            [](auto& list) { std::lock_guard<hpx::spinlock> l(list.mtx); });
+        return old_epoch;
+    }
+
     void abandon_outstanding_calls(std::uint32_t const locality_id)
+    {
+        abandon_outstanding_calls(
+            locality_id, (std::numeric_limits<std::uint64_t>::max)());
+    }
+
+    void abandon_outstanding_calls(
+        std::uint32_t const locality_id, std::uint64_t const fence_epoch)
     {
         // Move the calls to a list of their own (linked through next_), as
         // completing them may run arbitrary code. The references held by the
@@ -103,7 +127,8 @@ namespace hpx::parcelset::detail {
             for (outstanding_call* call = list.data; call != nullptr; /**/)
             {
                 outstanding_call* const next = call->next_;
-                if (call->locality_id_ == locality_id)
+                if (call->locality_id_ == locality_id &&
+                    call->fence_epoch_ <= fence_epoch)
                 {
                     call->unlink(list.data);
                     call->abandoned_ = true;
