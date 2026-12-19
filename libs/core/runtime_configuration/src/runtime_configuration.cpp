@@ -475,6 +475,8 @@ namespace hpx::util {
             // token to another locality
             "[hpx.termination_detection]",
             "send_timeout = ${HPX_TERMINATION_DETECTION_SEND_TIMEOUT:10000}",
+            "max_timed_out_probes = "
+            "${HPX_TERMINATION_DETECTION_MAX_TIMED_OUT_PROBES:3}",
 
             "[hpx.components]",
             "load_external = ${HPX_LOAD_EXTERNAL_COMPONENTS:1}",

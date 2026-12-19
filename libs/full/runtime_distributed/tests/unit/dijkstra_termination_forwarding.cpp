@@ -30,7 +30,12 @@ using hpx::components::server::detail::dijkstra_max_send_timeout_ms;
 using hpx::components::server::detail::dijkstra_min_send_timeout_ms;
 using hpx::components::server::detail::dijkstra_return_timeout;
 using hpx::components::server::detail::dijkstra_should_reprobe;
+using hpx::components::server::detail::dijkstra_timeout_color;
+using hpx::components::server::detail::dijkstra_timeout_only_probe;
+using hpx::components::server::detail::dijkstra_timeout_probe_count;
+using hpx::components::server::detail::dijkstra_valid_max_timed_out_probes;
 using hpx::components::server::detail::dijkstra_valid_send_timeout;
+using hpx::components::server::detail::dijkstra_work_color;
 
 namespace {
 
@@ -349,6 +354,37 @@ void test_color_after_failed_send()
     HPX_TEST(dijkstra_color_after_failed_send(true, true));
 }
 
+void test_timed_out_probe_bound()
+{
+    HPX_TEST(!dijkstra_valid_max_timed_out_probes(0));
+    HPX_TEST(dijkstra_valid_max_timed_out_probes(1));
+    HPX_TEST(dijkstra_valid_max_timed_out_probes(1000));
+    HPX_TEST(!dijkstra_valid_max_timed_out_probes(1001));
+
+    std::uint8_t color = 0;
+    color = dijkstra_color_after_failed_send(color, true);
+    HPX_TEST_EQ(color, dijkstra_timeout_color);
+    color = dijkstra_color_after_failed_send(color, false);
+    HPX_TEST_EQ(color, dijkstra_timeout_color);
+
+    HPX_TEST(!dijkstra_timeout_only_probe(0));
+    HPX_TEST(dijkstra_timeout_only_probe(dijkstra_timeout_color));
+    HPX_TEST(!dijkstra_timeout_only_probe(dijkstra_work_color));
+    HPX_TEST(!dijkstra_timeout_only_probe(
+        dijkstra_work_color | dijkstra_timeout_color));
+
+    std::size_t count = 0;
+    count = dijkstra_timeout_probe_count(count, dijkstra_timeout_color);
+    HPX_TEST_EQ(count, std::size_t(1));
+    count = dijkstra_timeout_probe_count(count, dijkstra_timeout_color);
+    HPX_TEST_EQ(count, std::size_t(2));
+    count = dijkstra_timeout_probe_count(
+        count, dijkstra_work_color | dijkstra_timeout_color);
+    HPX_TEST_EQ(count, std::size_t(0));
+    count = dijkstra_timeout_probe_count(count, dijkstra_timeout_color);
+    HPX_TEST_EQ(count, std::size_t(1));
+}
+
 // 12. A probe that skips a locality because the send to it timed out comes
 //     back black, so the initiator probes again, while a probe that skips a
 //     locality that is gone may still succeed. This replays the ring walk of
@@ -446,6 +482,7 @@ int main()
     test_bound_reached_only_when_nothing_is_reachable();
     test_send_timeout_limits();
     test_color_after_failed_send();
+    test_timed_out_probe_bound();
     test_timed_out_send_makes_the_probe_unsuccessful();
     test_return_timeout();
 

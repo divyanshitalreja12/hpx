@@ -137,7 +137,7 @@ namespace hpx::components::server {
       , main_thread_id_(std::this_thread::get_id())
       , shutdown_all_invoked_(false)
 #if defined(HPX_HAVE_NETWORKING)
-      , dijkstra_color_(false)
+      , dijkstra_color_(0)
 #endif
       , modules_(cfg.modules())
     {
@@ -191,6 +191,11 @@ namespace hpx::components::server {
 
 ///////////////////////////////////////////////////////////////////////////////
 namespace {
+
+#if defined(HPX_HAVE_NETWORKING)
+    std::atomic<bool> drop_termination_token_for_testing{false};
+    std::atomic<std::uint32_t> timeout_bound_hits_for_testing{0};
+#endif
 
     // wait for all futures to become ready, ignore disconnected locality errors
     void wait_all_ignore_disconnected_localities(
@@ -266,7 +271,41 @@ namespace {
         }
         return std::chrono::milliseconds(timeout);
     }
+
+    std::size_t dijkstra_max_timed_out_probes()
+    {
+        std::string const value = hpx::get_config_entry(
+            "hpx.termination_detection.max_timed_out_probes", "3");
+        std::int64_t const count =
+            hpx::util::from_string<std::int64_t>(value, std::int64_t(0));
+        if (!hpx::components::server::detail::
+                dijkstra_valid_max_timed_out_probes(count))
+        {
+            HPX_THROW_EXCEPTION(hpx::error::bad_parameter,
+                "dijkstra_max_timed_out_probes",
+                "invalid value \"{}\" of "
+                "hpx.termination_detection.max_timed_out_probes, expected "
+                "a number from 1 to 1000",
+                value);
+        }
+        return static_cast<std::size_t>(count);
+    }
 }    // namespace
+#endif
+
+#if defined(HPX_HAVE_NETWORKING)
+namespace hpx::components::server::detail {
+    void dijkstra_drop_token_for_testing(bool const enabled) noexcept
+    {
+        drop_termination_token_for_testing.store(
+            enabled, std::memory_order_relaxed);
+    }
+
+    std::uint32_t dijkstra_timeout_bound_hits_for_testing() noexcept
+    {
+        return timeout_bound_hits_for_testing.load(std::memory_order_relaxed);
+    }
+}    // namespace hpx::components::server::detail
 #endif
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -300,10 +339,8 @@ namespace hpx::components::server {
     void runtime_support::dijkstra_make_black()
     {
         // Rule 1: A machine sending a message makes itself black.
-        if (!dijkstra_color_)
-        {
-            dijkstra_color_ = true;
-        }
+        dijkstra_color_.fetch_or(
+            detail::dijkstra_work_color, std::memory_order_relaxed);
     }
 
     bool runtime_support::send_dijkstra_termination_token(
@@ -311,7 +348,8 @@ namespace hpx::components::server {
         [[maybe_unused]] std::uint32_t initiating_locality_id,
         [[maybe_unused]] std::uint64_t const probe,
         [[maybe_unused]] std::vector<std::uint32_t> const& ring,
-        [[maybe_unused]] bool dijkstra_token)
+        [[maybe_unused]] std::uint8_t& token_color,
+        [[maybe_unused]] std::vector<std::uint32_t>& timed_out_localities)
     {
         // First wait for this locality to become passive. We do this by
         // periodically checking the number of still running threads.
@@ -342,9 +380,12 @@ namespace hpx::components::server {
         // a message sent in between, and whitening after that point erases
         // that taint. If the send fails the taint is restored so that a retry
         // carries it.
-        bool const was_black = dijkstra_color_.exchange(false);
-        if (!passive || was_black)
-            dijkstra_token = true;
+        std::uint8_t local_color = dijkstra_color_.exchange(0);
+        if (!passive)
+        {
+            local_color |= detail::dijkstra_work_color;
+        }
+        token_color |= local_color;
 
 #if !defined(HPX_COMPUTE_DEVICE_CODE)
         // The outcome of the send is handed over through a promise that only
@@ -382,9 +423,12 @@ namespace hpx::components::server {
         // relaxed. A concurrent dijkstra_make_black() can only make it black
         // as well.
         auto const send_failed = [&](bool const timed_out) {
-            if (detail::dijkstra_color_after_failed_send(was_black, timed_out))
+            dijkstra_color_.fetch_or(detail::dijkstra_color_after_failed_send(
+                                         local_color, timed_out),
+                std::memory_order_relaxed);
+            if (timed_out)
             {
-                dijkstra_color_.store(true, std::memory_order_relaxed);
+                token_color |= detail::dijkstra_timeout_color;
             }
             return false;
         };
@@ -399,7 +443,8 @@ namespace hpx::components::server {
                     [done](std::error_code const& e, parcelset::parcel const&) {
                         done->set_value(e);
                     },
-                    initiating_locality_id, probe, ring, dijkstra_token);
+                    initiating_locality_id, probe, ring, token_color,
+                    timed_out_localities);
 
                 // post_cb returned without throwing, i.e. the completion
                 // callback above has been registered and will run once the
@@ -421,7 +466,9 @@ namespace hpx::components::server {
                         "complete within {} ms, trying the next locality "
                         "(the probe is unsuccessful)",
                         probe, target_locality_id, timeout.count());
-                    return send_failed(true);
+                    send_failed(true);
+                    timed_out_localities.push_back(target_locality_id);
+                    return false;
                 }
 
                 if (std::error_code const ec = outcome.get(); ec)
@@ -468,8 +515,14 @@ namespace hpx::components::server {
     // invoked during termination detection
     void runtime_support::dijkstra_termination(
         std::uint32_t const initiating_locality_id, std::uint64_t const probe,
-        std::vector<std::uint32_t> const& ring, bool const dijkstra_token)
+        std::vector<std::uint32_t> const& ring, std::uint8_t token_color,
+        std::vector<std::uint32_t> timed_out_localities)
     {
+        if (drop_termination_token_for_testing.load(std::memory_order_relaxed))
+        {
+            return;
+        }
+
         applier::applier& appl = hpx::applier::get_applier();
         agas::addressing_service& agas_client = naming::get_agas_client();
 
@@ -509,11 +562,8 @@ namespace hpx::components::server {
             // The color is stored before the promise is fulfilled, and the
             // initiator reads it only after its wait for the promise
             // returned, which orders the two. Relaxed is enough.
-            if (dijkstra_token)
-            {
-                // unsuccessful termination
-                dijkstra_color_.store(true, std::memory_order_relaxed);
-            }
+            dijkstra_color_.fetch_or(token_color, std::memory_order_relaxed);
+            dijkstra_timed_out_localities_ = HPX_MOVE(timed_out_localities);
             dijkstra_token_arrived_.set_value();
             return;
         }
@@ -548,7 +598,8 @@ namespace hpx::components::server {
             locality_id, initiating_locality_id,
             [&](std::uint32_t const target_locality_id) {
                 return send_dijkstra_termination_token(target_locality_id,
-                    initiating_locality_id, probe, ring, dijkstra_token);
+                    initiating_locality_id, probe, ring, token_color,
+                    timed_out_localities);
             }).has_value();
 
         if (!token_sent && initiating_locality_id != agas::get_locality_id())
@@ -564,9 +615,9 @@ namespace hpx::components::server {
             for (int attempt = 0;
                 !fallback_sent && attempt != max_fallback_attempts; ++attempt)
             {
-                fallback_sent =
-                    send_dijkstra_termination_token(initiating_locality_id,
-                        initiating_locality_id, probe, ring, dijkstra_token);
+                fallback_sent = send_dijkstra_termination_token(
+                    initiating_locality_id, initiating_locality_id, probe, ring,
+                    token_color, timed_out_localities);
             }
 
             if (!fallback_sent)
@@ -641,10 +692,14 @@ namespace hpx::components::server {
         // Bound those retries the way dijkstra_termination already bounds its
         // own fallback, so an unreachable locality ends shutdown with a
         // diagnostic instead of probing until the job hits its wall clock. A
-        // probe that is delivered and returns black is an ordinary
-        // unsuccessful probe under rule 3 and stays unbounded.
+        // probe that returns black because of work is an ordinary unsuccessful
+        // probe under rule 3 and stays unbounded. Repeated probes that fail
+        // only because of a transport timeout or a lost token are bounded.
         constexpr std::size_t max_undeliverable_probes = 3;
         std::size_t undeliverable_probes = 0;
+        std::size_t timed_out_probes = 0;
+        std::size_t const max_timed_out_probes =
+            dijkstra_max_timed_out_probes();
         bool reprobe = false;
 
         {
@@ -657,7 +712,7 @@ namespace hpx::components::server {
 
                 // Rule 4: Machine nr.0 initiates a probe by making itself white
                 // and sending a white token to machine nr.N - 1.
-                dijkstra_color_ = false;    // start off with white
+                dijkstra_color_.store(0);    // start off with white
 
                 // the localities this probe asks, see above
                 std::vector<std::uint32_t> const ring = current_ring();
@@ -675,6 +730,7 @@ namespace hpx::components::server {
                 {
                     std::unique_lock<dijkstra_mtx_type> const l(dijkstra_mtx_);
                     dijkstra_token_arrived_ = hpx::promise<void>();
+                    dijkstra_timed_out_localities_.clear();
                     token_arrived = dijkstra_token_arrived_.get_future();
                     dijkstra_awaited_probe_ = probe;
                 }
@@ -688,19 +744,22 @@ namespace hpx::components::server {
                     // reached nobody still reports a successful handoff.
                     // Count undeliverable probes off whether some other
                     // locality accepted the token instead.
+                    std::uint8_t token_color = 0;
+                    std::vector<std::uint32_t> timed_out_localities;
                     std::optional<std::uint32_t> target =
                         detail::dijkstra_forward_token(ring,
                             initiating_locality_id, initiating_locality_id,
                             [&](std::uint32_t const target_locality_id) {
                                 return send_dijkstra_termination_token(
                                     target_locality_id, initiating_locality_id,
-                                    probe, ring, dijkstra_color_);
+                                    probe, ring, token_color,
+                                    timed_out_localities);
                             });
 
                     if (!target &&
                         send_dijkstra_termination_token(initiating_locality_id,
-                            initiating_locality_id, probe, ring,
-                            dijkstra_color_))
+                            initiating_locality_id, probe, ring, token_color,
+                            timed_out_localities))
                     {
                         target = initiating_locality_id;
                     }
@@ -763,8 +822,12 @@ namespace hpx::components::server {
                             // thread reads the color below, and it carries
                             // no other data, so relaxed is enough.
                             dijkstra_awaited_probe_ = 0;
-                            dijkstra_color_.store(
-                                true, std::memory_order_relaxed);
+                            if (token_sent)
+                            {
+                                dijkstra_color_.fetch_or(
+                                    detail::dijkstra_timeout_color,
+                                    std::memory_order_relaxed);
+                            }
 
                             if (token_sent)
                             {
@@ -784,10 +847,16 @@ namespace hpx::components::server {
 
                 ++count;
 
+                std::uint8_t const probe_color =
+                    dijkstra_color_.load(std::memory_order_relaxed);
+                timed_out_probes = detail::dijkstra_timeout_probe_count(
+                    timed_out_probes, probe_color);
+
                 // Decide once whether to probe again and report off that same
                 // answer, so the diagnostic can never disagree with the loop.
-                reprobe = detail::dijkstra_should_reprobe(dijkstra_color_,
-                    undeliverable_probes, max_undeliverable_probes);
+                reprobe = detail::dijkstra_should_reprobe(probe_color != 0,
+                              undeliverable_probes, max_undeliverable_probes) &&
+                    timed_out_probes < max_timed_out_probes;
 
                 if (reprobe)
                 {
@@ -796,7 +865,46 @@ namespace hpx::components::server {
                         "After the completion of an unsuccessful probe, "
                         "initiate next probe.");
                 }
-                else if (dijkstra_color_)
+                else if (timed_out_probes == max_timed_out_probes)
+                {
+                    timeout_bound_hits_for_testing.fetch_add(
+                        1, std::memory_order_relaxed);
+                    std::vector<std::uint32_t> unanswered;
+                    {
+                        std::unique_lock<dijkstra_mtx_type> const l(
+                            dijkstra_mtx_);
+                        unanswered = HPX_MOVE(dijkstra_timed_out_localities_);
+                    }
+                    if (unanswered.empty())
+                    {
+                        // A token lost after a successful send does not tell
+                        // us which hop failed; name the possible localities.
+                        for (std::uint32_t const id : ring)
+                        {
+                            if (id != initiating_locality_id)
+                            {
+                                unanswered.push_back(id);
+                            }
+                        }
+                    }
+                    std::string ids;
+                    for (std::uint32_t const id : unanswered)
+                    {
+                        if (!ids.empty())
+                        {
+                            ids += ", ";
+                        }
+                        ids += std::to_string(id);
+                    }
+                    LRT_(error).format(
+                        "runtime_support::dijkstra_termination_detection: "
+                        "{} consecutive probes failed only because of "
+                        "timed-out sends or lost tokens (trial {}); "
+                        "unresponsive or possibly unresponsive locality "
+                        "ids: {}; giving up so shutdown can proceed.",
+                        max_timed_out_probes, count, ids);
+                }
+                else if (probe_color != 0)
                 {
                     // Still black and out of undeliverable probes. Report this
                     // loudly rather than blocking shutdown: the caller only

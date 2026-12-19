@@ -18,6 +18,39 @@
 
 namespace hpx::components::server::detail {
 
+    // A black token records why it is black. Ordinary work must keep the
+    // retry unbounded; a token lost or delayed by the transport can be bounded.
+    HPX_CXX_EXPORT inline constexpr std::uint8_t dijkstra_work_color = 1;
+    HPX_CXX_EXPORT inline constexpr std::uint8_t dijkstra_timeout_color = 2;
+
+    HPX_CXX_EXPORT constexpr bool dijkstra_timeout_only_probe(
+        std::uint8_t const color) noexcept
+    {
+        return (color & dijkstra_timeout_color) != 0 &&
+            (color & dijkstra_work_color) == 0;
+    }
+
+    HPX_CXX_EXPORT constexpr std::size_t dijkstra_timeout_probe_count(
+        std::size_t const previous, std::uint8_t const color) noexcept
+    {
+        return dijkstra_timeout_only_probe(color) ? previous + 1 : 0;
+    }
+
+    HPX_CXX_EXPORT constexpr bool dijkstra_valid_max_timed_out_probes(
+        std::int64_t const count) noexcept
+    {
+        return count >= 1 && count <= 1000;
+    }
+
+    // Simulates a locality that receives parcels but cannot answer the
+    // termination token. Used by the distributed shutdown regression only.
+#if defined(HPX_HAVE_NETWORKING)
+    HPX_CXX_EXPORT HPX_EXPORT void dijkstra_drop_token_for_testing(
+        bool enabled) noexcept;
+    HPX_CXX_EXPORT HPX_EXPORT std::uint32_t
+    dijkstra_timeout_bound_hits_for_testing() noexcept;
+#endif
+
     /// \brief Whether the initiator should initiate another termination probe.
     ///
     /// A probe that leaves the initiator black means some locality was still
@@ -92,6 +125,13 @@ namespace hpx::components::server::detail {
         bool const was_black, bool const timed_out) noexcept
     {
         return was_black || timed_out;
+    }
+
+    HPX_CXX_EXPORT constexpr std::uint8_t dijkstra_color_after_failed_send(
+        std::uint8_t const color, bool const timed_out) noexcept
+    {
+        return static_cast<std::uint8_t>(
+            color | (timed_out ? dijkstra_timeout_color : 0));
     }
 
     /// \brief How long the initiator waits for the token of a probe to come

@@ -199,9 +199,12 @@ namespace hpx::components::server {
         // (\a ring, see detail::dijkstra_make_ring()). A token of a probe a
         // locality has already seen (a duplicate, e.g. of a send that timed
         // out but was delivered anyway) or of an earlier probe is dropped.
+        // The color distinguishes ordinary work from a timed-out send, and
+        // the list names sends that timed out while the token was forwarded.
         void dijkstra_termination(std::uint32_t initiating_locality_id,
             std::uint64_t probe, std::vector<std::uint32_t> const& ring,
-            bool dijkstra_token);
+            std::uint8_t token_color,
+            std::vector<std::uint32_t> timed_out_localities);
 #endif
 
         ///////////////////////////////////////////////////////////////////////
@@ -400,7 +403,8 @@ namespace hpx::components::server {
 #if defined(HPX_HAVE_NETWORKING)
         bool send_dijkstra_termination_token(std::uint32_t target_locality_id,
             std::uint32_t initiating_locality_id, std::uint64_t probe,
-            std::vector<std::uint32_t> const& ring, bool dijkstra_token);
+            std::vector<std::uint32_t> const& ring, std::uint8_t& token_color,
+            std::vector<std::uint32_t>& timed_out_localities);
 #endif
 
     private:
@@ -422,7 +426,11 @@ namespace hpx::components::server {
         // probe, guarded by dijkstra_mtx_.
         hpx::promise<void> dijkstra_token_arrived_;
 
-        std::atomic<bool> dijkstra_color_;    // false: white, true: black
+        // Bits distinguish work from transport timeouts in a black probe.
+        std::atomic<std::uint8_t> dijkstra_color_;
+
+        // The token's confirmed timeouts, guarded by dijkstra_mtx_.
+        std::vector<std::uint32_t> dijkstra_timed_out_localities_;
 
         // The number of the last probe this locality initiated. Probe numbers
         // start at 1 and are never reused, across all termination detection

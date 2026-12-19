@@ -1883,6 +1883,7 @@ The ``hpx.termination_detection`` configuration section
 
    [hpx.termination_detection]
    send_timeout = ${HPX_TERMINATION_DETECTION_SEND_TIMEOUT:10000}
+   max_timed_out_probes = ${HPX_TERMINATION_DETECTION_MAX_TIMED_OUT_PROBES:3}
 
 .. _ini_hpx_termination_detection:
 
@@ -1906,6 +1907,15 @@ The ``hpx.termination_detection`` configuration section
        startup (e.g., ``--hpx:ini=hpx.termination_detection.send_timeout=val``)
        or set through the ``HPX_TERMINATION_DETECTION_SEND_TIMEOUT``
        environment variable.
+   * * ``hpx.termination_detection.max_timed_out_probes``
+     * Bounds consecutive probes that fail only because a token send times
+       out or a token does not return. This keeps shutdown from probing a
+       silent locality indefinitely without treating ordinary busy probes as
+       timeouts. On reaching the limit, HPX logs the affected or possibly
+       affected locality ids and proceeds with shutdown without confirming
+       distributed termination. Valid values are ``1`` to ``1000``; the
+       default is ``3``. Set this property at startup or through the
+       ``HPX_TERMINATION_DETECTION_MAX_TIMED_OUT_PROBES`` environment variable.
 
 The ``hpx.commandline`` configuration section
 .............................................
